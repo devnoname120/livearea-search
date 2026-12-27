@@ -73,6 +73,9 @@ const int kAppMgrErrorNotFound = static_cast<int>(0x80802012U);
 
 extern "C" int _sceAppMgrGetStatusByAppId(int app_id, AppStatus* app_status);
 
+const SceSize kLoaderStackSize = 64U * 1024U;
+const SceSize kWorkerStackSize = 8U * 1024U;
+
 SceUID g_worker = -1;
 paf::Plugin* g_plugin = NULL;
 livearea_search::SearchOverlay* g_overlay = NULL;
@@ -338,7 +341,8 @@ void UiFrame(void*) {
     UnlockState();
 }
 
-int WorkerMain(SceSize, void*) {
+/* Returns 1 once Search is registered with the main thread, 0 if it cannot be. */
+int LoaderMain(SceSize, void*) {
     livearea_search::StartupLog("worker entered");
     tai_module_info_t tai_paf;
     sceClibMemset(&tai_paf, 0, sizeof(tai_paf));
@@ -466,6 +470,38 @@ int WorkerMain(SceSize, void*) {
         g_ui_load_in_progress = false;
         UnlockState();
     }
+    return should_register ? 1 : 0;
+}
+
+/* The database and PAF need a large stack, but only once. Run them on a
+ * temporary thread, so that the worker that stays only keeps a small one. */
+bool RunLoader() {
+    const SceUID loader = sceKernelCreateThread(
+        "LiveAreaSearchLoader",
+        LoaderMain,
+        0x10000100,
+        kLoaderStackSize,
+        0,
+        0,
+        NULL);
+    livearea_search::StartupLogResult("worker loader create", loader);
+    if (loader < 0) {
+        return false;
+    }
+    int loaded = 0;
+    const int start_result = sceKernelStartThread(loader, 0, NULL);
+    livearea_search::StartupLogResult("worker loader start", start_result);
+    if (start_result >= 0) {
+        sceKernelWaitThreadEnd(loader, &loaded, NULL);
+    }
+    sceKernelDeleteThread(loader);
+    return loaded == 1;
+}
+
+int WorkerMain(SceSize, void*) {
+    if (!RunLoader()) {
+        return 0;
+    }
     while (IsRunning()) {
         PollShellVisibility();
 #if LIVEAREA_SEARCH_DIAGNOSTICS
@@ -587,7 +623,7 @@ extern "C" int module_start(SceSize, const void*) {
         "LiveAreaSearch",
         WorkerMain,
         0x10000100,
-        0x10000,
+        kWorkerStackSize,
         0,
         0,
         NULL);
